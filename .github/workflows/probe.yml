@@ -1,0 +1,39 @@
+name: time the requests mergify sends before the tests
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/probe.yml]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Time each request, five times
+        run: |
+          set -euo pipefail
+          api=https://api.mergify.com
+          base="$api/v1/ci/${GITHUB_REPOSITORY%%/*}/repositories/${GITHUB_REPOSITORY#*/}"
+          query="pipeline_name=$(jq -rn --arg v "$GITHUB_WORKFLOW" '$v|@uri')&job_name=$GITHUB_JOB"
+          fmt='%{http_code} connect %{time_connect} tls %{time_appconnect} first-byte %{time_starttransfer} total %{time_total}\n'
+          for i in 1 2 3 4 5; do
+            echo "== round $i"
+            printf 'id token:   '; curl -sS -o idt.json -w "$fmt" -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$api"
+            idt=$(jq -r .value idt.json); echo "::add-mask::$idt"
+            printf 'exchange:   '; curl -sS -o ex.json -w "$fmt" -H 'content-type: application/json' -d "{\"id_token\":\"$idt\"}" "$api/v1/ci/oidc/exchange"
+            tok=$(jq -r .token ex.json); echo "::add-mask::$tok"
+            for e in "test-states?state=quarantined&state=skipped&branch_name=main&$query&per_page=100" \
+                     "test-retry-context?$query&head_sha=$GITHUB_SHA" \
+                     "test-selection?branch=main&head_sha=$GITHUB_SHA&$query"; do
+              printf '%-19s' "${e%%\?*}:"; curl -sS -o /dev/null -w "$fmt" -H "Authorization: bearer $tok" "$base/$e"
+            done
+            printf 'git ls-remote:     '; /usr/bin/time -f '%e s' git ls-remote --quiet origin refs/notes/mergify/main
+            rm -f idt.json ex.json
+          done
